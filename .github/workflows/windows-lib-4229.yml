@@ -1,0 +1,80 @@
+name: Windows desktop library tests for 4229
+run-name: Windows desktop library tests for 4229
+on:
+  push:
+    branches: ['test/4229-windows-desktop-lib']
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    if: github.repository == 'wangxiaoming1027/cockpit-tools'
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: '256'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
+      RAYON_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify the candidate and runner
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD~2) -ne '8a4763bf5c0b1166fd35072e10480328b3f4b295') { throw 'Unexpected base commit' }
+          git log -3 --oneline
+          git diff --check HEAD~2 HEAD
+          rustup default stable
+          rustc --version
+          cargo --version
+          Get-CimInstance Win32_OperatingSystem | Format-List TotalVisibleMemorySize,FreePhysicalMemory,TotalVirtualMemorySize,FreeVirtualMemory
+      - name: Compile all Windows desktop library tests
+        shell: pwsh
+        run: cargo test --locked -p cockpit-tools --lib --no-run
+      - name: Run the Windows launch regression tests
+        shell: pwsh
+        continue-on-error: true
+        id: focus
+        run: |
+          cargo test --locked -p cockpit-tools --lib -- modules::process::codex_store_manifest_tests:: modules::process::codex_desktop_cli::tests:: modules::process::codex_package_launcher:: modules::process::process_codex_windows_vcruntime::tests:: modules::windows_command::tests:: worker_startup_suppresses_feedback_and_preserves_the_launch_context --test-threads=1
+      - name: Run the full Windows desktop library suite
+        id: suite
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $report = Join-Path $env:RUNNER_TEMP 'windows-suite.log'
+          cargo test --locked -p cockpit-tools --lib -- --test-threads=2 2>&1 | Tee-Object -FilePath $report
+          $status = $LASTEXITCODE
+          Get-Content -LiteralPath $report | Select-String -Pattern '^test result:|^test .* \.\.\. FAILED$' | ForEach-Object { $_.Line } | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          exit $status
+      - name: Compare failing cases with the unchanged upstream commit
+        if: failure() && steps.suite.outcome == 'failure'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $report = Join-Path $env:RUNNER_TEMP 'windows-suite.log'
+          $cases = @(Get-Content -LiteralPath $report | ForEach-Object { if ($_ -match '^test ([a-zA-Z0-9_:]+) \.\.\. FAILED$') { $Matches[1] } } | Sort-Object -Unique)
+          if ($cases.Count -eq 0 -or $cases.Count -gt 100) { Write-Output 'No bounded set of failures to compare'; exit 0 }
+          Write-Output "Rechecking $($cases.Count) cases sequentially on the patch"
+          cargo test --locked -p cockpit-tools --lib -- --exact @cases --test-threads=1
+          $patchStatus = $LASTEXITCODE
+          git switch --detach 8a4763bf5c0b1166fd35072e10480328b3f4b295
+          if ($LASTEXITCODE -ne 0) { throw 'Upstream checkout failed' }
+          Write-Output "Checking the same cases sequentially on upstream"
+          cargo test --locked -p cockpit-tools --lib -- --exact @cases --test-threads=1
+          $baseStatus = $LASTEXITCODE
+          Write-Output "Sequential comparison: patch exit $patchStatus, upstream exit $baseStatus" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          exit 0
+      - name: Require the targeted checks
+        if: always() && steps.focus.outcome == 'failure'
+        shell: pwsh
+        run: throw 'One or more launch checks failed'
